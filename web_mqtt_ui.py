@@ -145,7 +145,13 @@ class MqttBridge:
         self.auto_subscribe = auto_subscribe
 
     def start(self) -> None:
-        self.cli.connect(self.host, self.port, keepalive=30)
+        try:
+            self.cli.connect(self.host, self.port, keepalive=30)
+        except Exception as exc:
+            raise RuntimeError(
+                f"MQTT connect failed to {self.host}:{self.port}: {exc}. "
+                "Start the mock broker with 'python mock_mqtt_broker.py' or override --mqtt-host/--mqtt-port."
+            ) from exc
         self.cli.loop_start()
 
     def stop(self) -> None:
@@ -318,9 +324,12 @@ async function subOne() {
   await fetch('/subscribe', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({topic:t})});
 }
 
+const LOG_MAX_LINES = 200;
 function appendLog(line) {
   const log = document.getElementById('log');
-  log.textContent += line + "\\n";
+  const merged = (log.textContent + line + "\\n").split("\\n");
+  const trimmed = merged.slice(Math.max(merged.length - LOG_MAX_LINES - 1, 0));
+  log.textContent = trimmed.join("\\n");
   log.scrollTop = log.scrollHeight;
 }
 
@@ -495,7 +504,7 @@ class Handler(BaseHTTPRequestHandler):
 # ----------------------------- CLI & main ------------------------------------------
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Web MQTT UI server")
-    ap.add_argument("--mqtt-host", default="192.168.12.1", help="MQTT broker host (default 192.168.12.1)")
+    ap.add_argument("--mqtt-host", default="127.0.0.1", help="MQTT broker host (default 127.0.0.1)")
     ap.add_argument("--mqtt-port", type=int, default=3333, help="MQTT broker port (default 3333)")
     ap.add_argument("--client-id", default=None, help="MQTT client id (auto if omitted)")
     ap.add_argument("--http-host", default="127.0.0.1", help="HTTP bind host (default 127.0.0.1)")

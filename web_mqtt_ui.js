@@ -246,6 +246,95 @@ class MiniMqttClient extends EventEmitter {
   }
 }
 
+// ---------- RemoteControl decoder (protobuf, minimal) ----------
+const RC_KEY_MOUSE_X = 1;
+const RC_KEY_MOUSE_Y = 2;
+const RC_KEY_MOUSE_Z = 3;
+const RC_KEY_LEFT = 4;
+const RC_KEY_RIGHT = 5;
+const RC_KEY_KEYBOARD = 6;
+const RC_KEY_MID = 7;
+const RC_KEY_DATA = 8;
+
+function decodeVarint(buf, offset) {
+  let v = 0n;
+  let shift = 0n;
+  let i = offset;
+  while (i < buf.length) {
+    const b = BigInt(buf[i]);
+    v |= (b & 0x7fn) << shift;
+    i += 1;
+    if ((b & 0x80n) === 0n) return { value: v, next: i };
+    shift += 7n;
+    if (shift > 70n) break;
+  }
+  throw new Error('varint truncated');
+}
+
+function toInt32(n) {
+  const x = Number(BigInt.asUintN(32, n));
+  return x >= 0x80000000 ? x - 0x100000000 : x;
+}
+
+function toUint32(n) {
+  return Number(BigInt.asUintN(32, n));
+}
+
+function decodeRemoteControl(buf) {
+  const out = {};
+  let i = 0;
+  while (i < buf.length) {
+    const { value: key, next: k2 } = decodeVarint(buf, i);
+    i = k2;
+    const field = Number(key >> 3n);
+    const wire = Number(key & 0x7n);
+    if (wire === 0) {
+      const r = decodeVarint(buf, i);
+      i = r.next;
+      switch (field) {
+        case RC_KEY_MOUSE_X:
+          out.mouse_x = toInt32(r.value);
+          break;
+        case RC_KEY_MOUSE_Y:
+          out.mouse_y = toInt32(r.value);
+          break;
+        case RC_KEY_MOUSE_Z:
+          out.mouse_z = toInt32(r.value);
+          break;
+        case RC_KEY_LEFT:
+          out.left_button_down = r.value !== 0n;
+          break;
+        case RC_KEY_RIGHT:
+          out.right_button_down = r.value !== 0n;
+          break;
+        case RC_KEY_KEYBOARD:
+          out.keyboard_value = toUint32(r.value);
+          break;
+        case RC_KEY_MID:
+          out.mid_button_down = r.value !== 0n;
+          break;
+        default:
+          break;
+      }
+      continue;
+    }
+    if (wire === 2 && field === RC_KEY_DATA) {
+      const { value: len, next: l2 } = decodeVarint(buf, i);
+      i = l2;
+      const n = Number(len);
+      const end = i + n;
+      if (end > buf.length) break;
+      const d = buf.slice(i, end);
+      out.data_hex = d.toString('hex');
+      i = end;
+      continue;
+    }
+    // unsupported wire type; stop parsing to avoid infinite loop
+    break;
+  }
+  return out;
+}
+
 // ---------- SSE management ----------
 const clients = new Set();
 function pushEvent(obj) {
@@ -341,7 +430,8 @@ async function send(){
 async function subAll(){await fetch('/subscribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({all:true})});}
 async function subOne(){const t=document.getElementById('subOne').value;if(!t) return;await fetch('/subscribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({topic:t})});}
 function appendLog(line){const log=document.getElementById('log');log.textContent+=line+'\\n';log.scrollTop=log.scrollHeight;}
-function startSSE(){const es=new EventSource('/events');es.onmessage=(ev)=>{try{const obj=JSON.parse(ev.data);if(obj.kind==='status'){setStatus(obj.status,obj.status==='connected');}appendLog(JSON.stringify(obj));}catch(e){appendLog(ev.data);}};es.onerror=()=>setStatus('disconnected',false);}
+function fmtRC(rc){if(!rc)return null;return `[RC] mouse x=${rc.mouse_x??'-'} y=${rc.mouse_y??'-'} z=${rc.mouse_z??'-'} btn L:${rc.left_button_down?'1':'0'} R:${rc.right_button_down?'1':'0'} M:${rc.mid_button_down?'1':'0'} key 0x${(rc.keyboard_value||0).toString(16)}${rc.data_hex?` data ${rc.data_hex}`:''}`;}
+function startSSE(){const es=new EventSource('/events');es.onmessage=(ev)=>{try{const obj=JSON.parse(ev.data);if(obj.kind==='status'){setStatus(obj.status,obj.status==='connected');return;}if(obj.kind==='recv'&&obj.topic==='RemoteControl'&&obj.payload_rc){appendLog(fmtRC(obj.payload_rc));return;}appendLog(JSON.stringify(obj));}catch(e){appendLog(ev.data);}};es.onerror=()=>setStatus('disconnected',false);}
 document.getElementById('send').onclick=send;
 document.getElementById('topic').onchange=refreshHint;
 document.getElementById('subAll').onclick=subAll;
@@ -532,14 +622,22 @@ function main() {
     });
   });
   mqttClient.on('message', ({ topic, qos, payload }) => {
-    pushEvent({
+    const evt = {
       kind: 'recv',
       topic,
       qos,
       bytes: payload.length,
       payload_hex: payload.toString('hex'),
       ts: Date.now() / 1000,
-    });
+    };
+    if (topic === 'RemoteControl') {
+      try {
+        evt.payload_rc = decodeRemoteControl(payload);
+      } catch (_) {
+        // ignore decode errors; fall back to hex
+      }
+    }
+    pushEvent(evt);
   });
   mqttClient.on('close', () => pushEvent({ kind: 'status', status: 'disconnected', ts: Date.now() / 1000 }));
   mqttClient.on('error', (err) => pushEvent({ kind: 'status', status: 'error', error: err.message, ts: Date.now() / 1000 }));
